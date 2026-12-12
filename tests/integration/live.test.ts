@@ -83,6 +83,26 @@ describe('Phase 5 – Live Validation', () => {
     expect(result.eurlex_url).toContain('32024R1689')
   }, TIMEOUT)
 
+  // M-LIVE-2 (#108): GDPR and DSA timed out under FILTER(STR(?celexVal) = "...");
+  // with a typed xsd:string anchor both resolve in ~1s with full metadata.
+  it('M-LIVE-2: metadataQuery resolves GDPR (32016R0679) and DSA (32022R2065) reliably (#108)', async () => {
+    const gdpr = await client.metadataQuery('32016R0679', 'ENG')
+    expect(gdpr.celex_id).toBe('32016R0679')
+    expect(gdpr.date_document).toBe('2016-04-27')
+    expect(gdpr.in_force).toBe(true)
+    expect(gdpr.authors.length).toBeGreaterThan(0)
+    expect(gdpr.eurovoc_concepts.length).toBeGreaterThan(0)
+    expect(gdpr.legal_basis.length).toBeGreaterThan(0)
+
+    const dsa = await client.metadataQuery('32022R2065', 'ENG')
+    expect(dsa.celex_id).toBe('32022R2065')
+    expect(dsa.date_document).toBe('2022-10-19')
+    expect(dsa.in_force).toBe(true)
+    expect(dsa.authors.length).toBeGreaterThan(0)
+    expect(dsa.eurovoc_concepts.length).toBeGreaterThan(0)
+    expect(dsa.legal_basis.length).toBeGreaterThan(0)
+  }, TIMEOUT)
+
   // C-LIVE-1: Citations for DSGVO (use ENG — more related acts have English titles)
   it('C-LIVE-1: citationsQuery returns citations for DSGVO (32016R0679)', async () => {
     const result = await client.citationsQuery('32016R0679', 'ENG', 'both', 50)
@@ -209,6 +229,28 @@ describe('Phase 5 – Live Validation', () => {
     )
   }, TIMEOUT)
 
+  // ID-LIVE-4 (#86 probe, 2026-12-04): a consolidated version has its own dated
+  // ELI without "/oj"; it resolves to the consolidated CELEX.
+  it('ID-LIVE-4: a dated ELI resolves to the consolidated CELEX', async () => {
+    expect(
+      await client.resolveEliToCelex('http://data.europa.eu/eli/dir/2015/2366/2025-01-17')
+    ).toBe('02015L2366-20250117')
+    expect(await client.resolveEliToCelex('reg/2016/679/2016-05-04')).toBe('02016R0679-20160504')
+  }, TIMEOUT)
+
+  // CON-LIVE-2 (#86): eurlex_consolidated with an as-of date returns the PSD2
+  // version that applied then (versions 2015-12-23, 2024-04-08, 2025-01-17), and
+  // the consolidated CELEX is fetchable through the plain document path.
+  it('CON-LIVE-2: fetchConsolidated with a date picks the version that applied then', async () => {
+    const result = await client.fetchConsolidated('dir', 2015, 2366, 'ENG', '2020-03-01')
+    expect(result.consolidatedCelex).toBe('02015L2366-20151223')
+    expect(result.upcomingConsolidatedCelex).toBe('02015L2366-20240408')
+    expect(result.eliUrl).toBe('http://data.europa.eu/eli/dir/2015/2366/2015-12-23')
+
+    const viaFetch = await client.fetchDocument('02015L2366-20151223', 'ENG')
+    expect(stripHtml(viaFetch)).toBe(stripHtml(result.content))
+  }, TIMEOUT)
+
   // CL-LIVE-1 (Task 3): ECLI lookup — Google Spain by ECLI resolves to CELEX
   // 62012CJ0131 with type JUDG. Exercises the cdm:case-law_ecli anchor.
   it('CL-LIVE-1: caseLawQuery by ECLI finds Google Spain (62012CJ0131)', async () => {
@@ -227,6 +269,21 @@ describe('Phase 5 – Live Validation', () => {
     expect(first.type).toBe('JUDG')
     expect(first.date).toBe('2014-05-13')
     expect(first.eurlex_url).toContain('CELEX:62012CJ0131')
+  }, TIMEOUT)
+
+  // CL-LIVE-1b (#108): exact celex_id lookup via typed VALUES ?celex at top of WHERE.
+  it('CL-LIVE-1b: caseLawQuery by celex_id finds Google Spain (62012CJ0131) (#108)', async () => {
+    const result = await client.caseLawQuery({
+      celex_id: '62012CJ0131',
+      court: 'any',
+      type: 'any',
+      language: 'ENG',
+      limit: 10,
+    })
+
+    expect(result.total).toBe(1)
+    expect(result.results[0].celex).toBe('62012CJ0131')
+    expect(result.results[0].ecli).toBe('ECLI:EU:C:2014:317')
   }, TIMEOUT)
 
   // CL-LIVE-2 (Task 3): related_celex — case law interpreting the GDPR
@@ -248,6 +305,77 @@ describe('Phase 5 – Live Validation', () => {
     }
   }, TIMEOUT)
 
+  // CL-LIVE-PROV (#89): provision filter on GDPR Art. 17 with type=JUDG — the
+  // combination that timed out before the anchor became a LIMITed subquery.
+  // C-460/20 (62020CJ0460) is tagged as interpreting Art. 17(3)(a); verified
+  // live 2026-12-04.
+  it('CL-LIVE-PROV: caseLawQuery provision=17 ranks GDPR Art. 17 rulings', async () => {
+    const result = await client.caseLawQuery({
+      related_celex: '32016R0679',
+      provision: '17',
+      court: 'COURT_JUSTICE',
+      type: 'JUDG',
+      language: 'ENG',
+      limit: 50,
+    })
+
+    expect(result.total).toBeGreaterThanOrEqual(5)
+    expect(result.results[0].provision_match?.relevance).toBe('subject')
+    const google = result.results.find((r) => r.celex === '62020CJ0460')
+    expect(google?.provision_match?.relations).toContain('interprets')
+    for (const r of result.results) {
+      expect(r.type).toBe('JUDG')
+      for (const code of r.provision_match?.provisions ?? []) expect(code).toMatch(/^A0*17(P|L|SNT|$)/)
+    }
+  }, TIMEOUT)
+
+  // CL-LIVE-PROV-2 (#104): C-667/21 (62021CJ0667) has its GDPR Art. 6(1) provision
+  // annotations on a DEU-only duplicate Cellar work while its ENG expression sits on
+  // the 23-language main work. Joining through ?celex keeps it in ENG results.
+  it('CL-LIVE-PROV-2: provision filter includes rulings tagged on a single-language duplicate work (#104)', async () => {
+    const result = await client.caseLawQuery({
+      related_celex: '32016R0679',
+      provision: '6(1)',
+      court: 'any',
+      type: 'JUDG',
+      language: 'ENG',
+      date_from: '2023-01-01',
+      date_to: '2023-12-31',
+      limit: 100,
+    })
+
+    const krankenversicherung = result.results.find((r) => r.celex === '62021CJ0667')
+    expect(krankenversicherung).toBeDefined()
+    expect(krankenversicherung?.ecli).toBe('ECLI:EU:C:2023:1022')
+    expect(krankenversicherung?.provision_match?.provisions.length).toBeGreaterThanOrEqual(1)
+  }, TIMEOUT)
+
+  // CL-LIVE-PROV-3 (#107): Virtuoso silently dropped valid rulings (62017CJ0496,
+  // 62019CJ0061, 62021CJ0034, 62021CJ0579) when an outer FILTER(?date <= ...)
+  // was evaluated over the grouped provision subquery. Applying date bounds
+  // client-side keeps every in-window ruling.
+  it('CL-LIVE-PROV-3: provision filter with date_to keeps all in-window rulings (#107)', async () => {
+    const result = await client.caseLawQuery({
+      related_celex: '32016R0679',
+      provision: '6',
+      court: 'any',
+      type: 'JUDG',
+      language: 'ENG',
+      date_to: '2023-06-30',
+      limit: 50,
+    })
+
+    const celexes = result.results.map((r) => r.celex)
+    expect(celexes).toContain('62017CJ0496')
+    expect(celexes).toContain('62019CJ0061')
+    expect(celexes).toContain('62021CJ0034')
+    expect(celexes).toContain('62021CJ0579')
+    for (const r of result.results) {
+      expect(r.date).toMatch(/^\d{4}-\d{2}-\d{2}/)
+      expect(r.date.slice(0, 10) <= '2023-06-30').toBe(true)
+    }
+  }, TIMEOUT)
+
   // CL-LIVE-3 (Task 3): title-substring search — "Schrems" finds the Schrems II
   // judgment (62018CJ0311). Exercises the no-ORDER-BY oversample path on sector 6.
   it('CL-LIVE-3: caseLawQuery title search "Schrems" finds Schrems II (62018CJ0311)', async () => {
@@ -261,6 +389,74 @@ describe('Phase 5 – Live Validation', () => {
 
     expect(result.total).toBeGreaterThanOrEqual(1)
     expect(result.results.map((r) => r.celex)).toContain('62018CJ0311')
+  }, TIMEOUT)
+
+  // CL-LIVE-4 (#97): standalone case numbers resolve via typed CELEX VALUES
+  // fast-path (C-131/12, pre-1989 26/62, T-548/25), while a later number in a
+  // joined case (C-594/12, Digital Rights Ireland) falls back to the title scan.
+  it('CL-LIVE-4: caseLawQuery resolves case numbers via CELEX fast-path and falls back for joined cases', async () => {
+    const googleSpain = await client.caseLawQuery({
+      query: 'C-131/12',
+      court: 'any',
+      type: 'any',
+      language: 'ENG',
+      limit: 10,
+    })
+    expect(googleSpain.results.map((r) => r.celex)).toContain('62012CJ0131')
+    expect(googleSpain.results.map((r) => r.celex)).toContain('62012CC0131')
+
+    const vanGend = await client.caseLawQuery({
+      query: '26/62',
+      court: 'any',
+      type: 'JUDG',
+      language: 'ENG',
+      limit: 10,
+    })
+    expect(vanGend.results.map((r) => r.celex)).toContain('61962CJ0026')
+
+    const gcOrder = await client.caseLawQuery({
+      query: 'T-548/25',
+      court: 'GENERAL_COURT',
+      type: 'ORDER',
+      language: 'ENG',
+      limit: 10,
+    })
+    expect(gcOrder.results.map((r) => r.celex)).toContain('62025TO0548')
+
+    // Multi-order case T-201/04: (02) and (03) suffixed orders are returned too.
+    const multiOrder = await client.caseLawQuery({
+      query: 'T-201/04',
+      court: 'any',
+      type: 'any',
+      language: 'ENG',
+      limit: 10,
+    })
+    const multiCelexes = multiOrder.results.map((r) => r.celex)
+    expect(multiCelexes).toContain('62004TJ0201')
+    expect(multiCelexes).toContain('62004TO0201')
+    expect(multiCelexes).toContain('62004TO0201(02)')
+    expect(multiCelexes).toContain('62004TO0201(03)')
+
+    // PPU case C-601/15 PPU: includes AG View (CP / VIEW_AG) under type=any.
+    const ppu = await client.caseLawQuery({
+      query: 'C-601/15 PPU',
+      court: 'any',
+      type: 'any',
+      language: 'ENG',
+      limit: 10,
+    })
+    expect(ppu.results.map((r) => r.celex)).toContain('62015CJ0601')
+    expect(ppu.results.map((r) => r.celex)).toContain('62015CP0601')
+
+    // Second number of joined cases C-293/12 & C-594/12: VALUES misses, title scan finds 62012CJ0293.
+    const joined = await client.caseLawQuery({
+      query: 'C-594/12',
+      court: 'any',
+      type: 'JUDG',
+      language: 'ENG',
+      limit: 10,
+    })
+    expect(joined.results.map((r) => r.celex)).toContain('62012CJ0293')
   }, TIMEOUT)
 
   // TR-LIVE-1 (Task 4): NIS2 (32022L2555) national implementing measures without a

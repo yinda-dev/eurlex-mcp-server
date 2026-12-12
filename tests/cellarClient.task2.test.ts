@@ -232,10 +232,10 @@ describe('citationsQuery() – both-direction split', () => {
 })
 
 // ===========================================================================
-// 5. Consolidated CELEX anchored-regex matching
+// 5. Consolidated CELEX lookup: anchored on the base act, filtered client-side
 // ===========================================================================
-describe('findConsolidatedCelex() – anchored regex', () => {
-  it('T2-5a – uses an anchored REGEX, not a bare STRSTARTS prefix', async () => {
+describe('findConsolidatedCelex() – anchored lookup', () => {
+  it('T2-5a – anchors on the base act via act_consolidated_consolidates_resource_legal, no REGEX scan', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ results: { bindings: [{ celex: { value: '02024R1689-20240712' } }] } }),
@@ -245,14 +245,20 @@ describe('findConsolidatedCelex() – anchored regex', () => {
     await client.findConsolidatedCelex('reg', 2024, 1689)
 
     const body = sparqlBody(0)
-    expect(body).toContain('REGEX(STR(?celex), "^02024R1689(-[0-9]{8})?$")')
-    expect(body).not.toContain('STRSTARTS')
-    // invariant preserved: newest consolidation is lexicographically largest
+    // A REGEX over every CELEX literal in Cellar times out live (2026-12-03);
+    // the query must start from the base act's exact typed CELEX literal instead.
+    expect(body).toContain('PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>')
+    expect(body).toContain('?base cdm:resource_legal_id_celex "32024R1689"^^xsd:string .')
+    expect(body).not.toContain('FILTER(STR(?baseCelex)')
+    expect(body).toContain('?cons cdm:act_consolidated_consolidates_resource_legal ?base .')
+    expect(body).toContain('FILTER(STRSTARTS(STR(?celex), "02024R1689"))')
+    expect(body).not.toContain('REGEX')
+    expect(body).not.toContain('DISTINCT')
     expect(body).toContain('ORDER BY DESC(?celex)')
-    expect(body).toContain('LIMIT 1')
+    expect(body).toContain('LIMIT 100')
   })
 
-  it('T2-5b – zero-pads the number to 4 digits in the regex', async () => {
+  it('T2-5b – zero-pads the number to 4 digits in base and prefix', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ results: { bindings: [] } }),
@@ -261,6 +267,29 @@ describe('findConsolidatedCelex() – anchored regex', () => {
     const client = new CellarClient()
     await client.findConsolidatedCelex('reg', 2016, 679)
 
-    expect(sparqlBody(0)).toContain('REGEX(STR(?celex), "^02016R0679(-[0-9]{8})?$")')
+    expect(sparqlBody(0)).toContain('?base cdm:resource_legal_id_celex "32016R0679"^^xsd:string .')
+    expect(sparqlBody(0)).toContain('FILTER(STRSTARTS(STR(?celex), "02016R0679"))')
+  })
+
+  it('T2-5c – drops a longer document number and other acts\' consolidations client-side', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        results: {
+          bindings: [
+            { celex: { value: '02016R06791-20200101' } },
+            { celex: { value: '02016R0679-20160504' } },
+            { celex: { value: '02016R0679' } },
+            { celex: { value: '02013L0034-20270130' } },
+          ],
+        },
+      }),
+    })
+
+    const client = new CellarClient()
+    expect(await client.listConsolidatedCelexes('reg', 2016, 679)).toEqual([
+      '02016R0679-20160504',
+      '02016R0679',
+    ])
   })
 })

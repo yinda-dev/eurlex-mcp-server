@@ -19,11 +19,11 @@ export const sparqlSchema = z
         'A raw SPARQL 1.1 query against the EU Publications Office (Cellar) endpoint. ' +
           'Read-only: only SELECT and ASK are accepted (SPARQL Update and federated SERVICE ' +
           'clauses are rejected). If a SELECT has no top-level LIMIT one is appended automatically; ' +
-          'a top-level LIMIT above 100 is rejected. Uses the CDM ontology — see the eurlex_guide ' +
-          'prompt for the property cheat sheet. Example: ' +
+          'a top-level LIMIT above 100 is rejected. Uses the CDM ontology — call the eurlex_guide ' +
+          'tool for the property cheat sheet. Example: ' +
           'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#> ' +
-          'SELECT ?celex WHERE { ?w cdm:resource_legal_id_celex ?celex . ' +
-          'FILTER(STR(?celex) = "32016R0679") } LIMIT 1',
+          'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ' +
+          'SELECT ?w WHERE { ?w cdm:resource_legal_id_celex "32016R0679"^^xsd:string . } LIMIT 1',
       ),
   })
   .strict();
