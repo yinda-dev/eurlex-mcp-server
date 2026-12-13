@@ -30,7 +30,7 @@ function sparqlBody(callIndex = 0): string {
 // resolveEliToCelex
 // ===========================================================================
 describe('resolveEliToCelex()', () => {
-  it('R-ELI1 – builds a cdm:resource_legal_eli literal filter with the canonical URI', async () => {
+  it('R-ELI1 – builds a typed cdm:resource_legal_eli xsd:anyURI lookup with the canonical URI', async () => {
     mockFetch.mockResolvedValueOnce(jsonResponse([{ celex: '32016R0679' }]))
     const client = new CellarClient()
 
@@ -38,10 +38,11 @@ describe('resolveEliToCelex()', () => {
 
     expect(celex).toBe('32016R0679')
     const body = sparqlBody()
-    expect(body).toContain('cdm:resource_legal_eli ?eli')
+    expect(body).toContain('PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>')
     expect(body).toContain(
-      'FILTER(STR(?eli) = "http://data.europa.eu/eli/reg/2016/679/oj")'
+      '?work cdm:resource_legal_eli "http://data.europa.eu/eli/reg/2016/679/oj"^^xsd:anyURI .',
     )
+    expect(body).not.toContain('FILTER(STR(')
     expect(body).toContain('cdm:resource_legal_id_celex ?celex')
   })
 
@@ -61,6 +62,35 @@ describe('resolveEliToCelex()', () => {
     await expect(client.resolveEliToCelex('reg/1800/999')).rejects.toThrow(
       /Could not resolve ELI .* no matching EU act found/
     )
+  })
+
+  it('R-ELI5 – a dated ELI resolves to the consolidated CELEX (issue #86)', async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse([{ celex: '02015L2366-20250117' }]))
+    const client = new CellarClient()
+
+    const celex = await client.resolveEliToCelex('http://data.europa.eu/eli/dir/2015/2366/2025-01-17')
+
+    expect(celex).toBe('02015L2366-20250117')
+    expect(sparqlBody()).toContain(
+      '?work cdm:resource_legal_eli "http://data.europa.eu/eli/dir/2015/2366/2025-01-17"^^xsd:anyURI .',
+    )
+  })
+
+  it('R-ELI6 – an unresolved dated ELI points to eurlex_consolidated with date', async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse([]))
+    const client = new CellarClient()
+
+    const error = await client
+      .resolveEliToCelex('dir/2015/2366/2025-06-01')
+      .catch((e: Error) => e)
+
+    const message = (error as Error).message
+    expect(message).toContain('2025-06-01')
+    expect(message).toContain('eurlex_consolidated')
+    expect(message).toMatch(/\bdate\b/)
+    // The cause is not known: the act itself may be wrong.
+    expect(message).toMatch(/wrong act|no such act/i)
+    expect(message).toContain('eurlex_fetch')
   })
 
   it('R-ELI4 – malformed ELI is rejected before any network call', async () => {

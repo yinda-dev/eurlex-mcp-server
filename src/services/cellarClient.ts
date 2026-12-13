@@ -13,6 +13,10 @@ import {
   EUROVOC_LABEL_CACHE_MAX_ENTRIES,
   CONSOLIDATED_CELEX_CACHE_TTL_MS,
   CONSOLIDATED_CELEX_CACHE_MAX_ENTRIES,
+  CONSOLIDATED_VERSIONS_LIMIT,
+  CONSOLIDATION_TIME_ZONE,
+  CASE_LAW_PROVISION_ROW_LIMIT,
+  CASE_LAW_PROVISION_WORK_LIMIT,
   METADATA_CACHE_TTL_MS,
   METADATA_CACHE_MAX_ENTRIES,
 } from '../constants.js';
@@ -28,6 +32,7 @@ import type {
   CaseLawQueryParams,
   CaseLawEntry,
   CaseLawResult,
+  ProvisionMatch,
   TranspositionQueryParams,
   TranspositionEntry,
   TranspositionResult,
@@ -35,9 +40,15 @@ import type {
 } from '../types.js';
 import { sortDedupSlice } from '../utils.js';
 
+import { caseNumberToCelexCandidates, parseCaseNumber } from './caseNumber.js';
 import { parseNoticeEffectDates } from './cellarNotice.js';
 import { selectEntryIntoForce } from './effectDates.js';
-import { normalizeEliToCanonicalUri, normalizeOjRefToResourceUri } from './identifiers.js';
+import {
+  isEliVersionDate,
+  normalizeEliToCanonicalUri,
+  normalizeOjRefToResourceUri,
+} from './identifiers.js';
+import { parseCitingParagraphs, parseProvision, provisionRegex } from './provision.js';
 import { proxyFetch } from './proxyFetch.js';
 import { TtlCache } from './ttlCache.js';
 
@@ -121,9 +132,21 @@ interface CaseLawSparqlResponse {
       title: SparqlBindingValue;
       date?: SparqlBindingValue;
       resType: SparqlBindingValue;
+      /**
+       * Provision filter only: the ruling's matches, `;`-separated, each
+       * "how|code|paragraphs" — e.g. "cites|A17P1|N 1 26;interprets|A17P1|".
+       */
+      hits?: SparqlBindingValue;
     }[];
   };
 }
+
+/** Rank of a provision-match relevance level; lower sorts first. */
+const PROVISION_RELEVANCE_RANK: Record<ProvisionMatch['relevance'], number> = {
+  subject: 0,
+  discussed: 1,
+  mentioned: 2,
+};
 
 /** Shape of the transposition (NIM) SPARQL JSON results */
 interface TranspositionSparqlResponse {
@@ -196,6 +219,55 @@ function escapeRegexMetachars(input: string): string {
 }
 
 /**
+ * Hyphen characters Cellar titles use interchangeably in case numbers:
+ * U+002D HYPHEN-MINUS, U+2010 HYPHEN, U+2011 NON-BREAKING HYPHEN. Probed
+ * 2026-11-24 (issue #87): "C‑131/12" (Google Spain) uses U+2011, "C-311/18"
+ * (Schrems II) uses U+002D, so a single-variant CONTAINS misses one of them.
+ */
+const TITLE_HYPHENS = ['-', '\u2010', '\u2011'] as const;
+const TITLE_HYPHEN_REGEX = /[-\u2010\u2011]/g;
+
+/**
+ * Returns the title-search variants of `query`: the input itself when it holds
+ * no hyphen, otherwise one variant per character in TITLE_HYPHENS with every
+ * hyphen replaced by that character (ASCII first). Replacement is uniform —
+ * a title spells all its case numbers with the same hyphen — which keeps the
+ * variant count at three instead of growing with each hyphen.
+ */
+export function hyphenVariants(query: string): string[] {
+  if (query.match(TITLE_HYPHEN_REGEX) === null) return [query];
+  return TITLE_HYPHENS.map((hyphen) => query.replace(TITLE_HYPHEN_REGEX, hyphen));
+}
+
+/**
+ * Calendar date of `epochMs` in CONSOLIDATION_TIME_ZONE as "YYYYMMDD" — the
+ * same shape as a consolidated CELEX's date suffix, so the two compare as
+ * strings.
+ */
+function consolidationDateStamp(epochMs: number): string {
+  // The en-CA locale formats as YYYY-MM-DD.
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: CONSOLIDATION_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  })
+    .format(new Date(epochMs))
+    .replace(/-/g, '');
+}
+
+/** "-YYYYMMDD" suffix of a consolidated CELEX as "YYYYMMDD", or null when absent. */
+function consolidatedCelexStamp(celex: string): string | null {
+  const match = /-(\d{8})$/.exec(celex);
+  return match ? match[1] : null;
+}
+
+/** "YYYYMMDD" → "YYYY-MM-DD". */
+function stampToIsoDate(stamp: string): string {
+  return `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}`;
+}
+
+/**
  * Error carrying an HTTP status code, so the retry logic can decide
  * (based on the status alone) whether a failure is retryable.
  */
@@ -264,7 +336,11 @@ export class CellarClient {
   // Instance-level TTL caches (Task 6) — expiry on read only, no timers.
   // Errors are never cached; a legitimate "not found" (null) result is.
   private readonly eurovocLabelCache: TtlCache<string | null>;
-  private readonly consolidatedCelexCache: TtlCache<string | null>;
+  // Lists ALL consolidated CELEX IDs of an act (newest first), independent of
+  // today's date — which one applies today is decided on every read, so a
+  // cached list never outlives a date change (issue #85).
+  private readonly consolidatedCelexCache: TtlCache<string[]>;
+  private readonly now: () => number;
   private readonly metadataCache: TtlCache<MetadataResult>;
   private readonly effectDatesCache: TtlCache<EffectDate[] | null>;
 
@@ -274,6 +350,7 @@ export class CellarClient {
       ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)));
 
     const now = options.now ?? Date.now;
+    this.now = now;
     this.eurovocLabelCache = new TtlCache(
       EUROVOC_LABEL_CACHE_MAX_ENTRIES,
       EUROVOC_LABEL_CACHE_TTL_MS,
@@ -306,7 +383,10 @@ export class CellarClient {
     }
   }
 
-  private async executeSparql<T>(sparql: string): Promise<T> {
+  private async executeSparql<T>(
+    sparql: string,
+    queryKind: 'search' | 'lookup' = 'search',
+  ): Promise<T> {
     try {
       return await this.withRetry(async () => {
         const response = await proxyFetch(SPARQL_ENDPOINT, {
@@ -326,9 +406,12 @@ export class CellarClient {
     } catch (error) {
       if (isTimeoutError(error)) {
         const seconds = Math.round(REQUEST_TIMEOUT_MS / 1000);
+        const hint =
+          queryKind === 'lookup'
+            ? 'The Cellar SPARQL endpoint did not respond in time — please retry in a moment.'
+            : 'The Cellar endpoint is slow for broad queries — narrow the search with resource_type, date_from/date_to, or a more specific query.';
         throw new Error(
-          `SPARQL query timed out after ${seconds}s (after ${MAX_RETRIES} retries). ` +
-            'The Cellar endpoint is slow for broad queries — narrow the search with resource_type, date_from/date_to, or a more specific query.',
+          `SPARQL query timed out after ${seconds}s (after ${MAX_RETRIES} retries). ${hint}`,
           { cause: error },
         );
       }
@@ -622,8 +705,11 @@ export class CellarClient {
       '  (GROUP_CONCAT(DISTINCT ?dirCode; separator="|||") AS ?dirCodes)',
       '  (GROUP_CONCAT(DISTINCT ?basisCelex; separator="|||") AS ?legalBases)',
       'WHERE {',
-      `  ?work cdm:resource_legal_id_celex ?celexVal .`,
-      `  FILTER(STR(?celexVal) = "${escapeSparqlString(celexId)}")`,
+      // Exact typed xsd:string literal (#108): Cellar stores CELEX IDs as
+      // xsd:string (50k/50k live sample, 2026-12-10). FILTER(STR(?celexVal) = …)
+      // defeats Virtuoso's (P,O,S) index lookup and caused >30s timeouts on
+      // GDPR/DSA/etc.; matching the typed literal directly answers in <1s.
+      `  ?work cdm:resource_legal_id_celex "${escapeSparqlString(celexId)}"^^xsd:string .`,
       `  ?expr cdm:expression_belongs_to_work ?work .`,
       `  ?expr cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/${lang}> .`,
       `  ?expr cdm:expression_title ?titleRaw .`,
@@ -687,7 +773,7 @@ export class CellarClient {
 
     const sparql = this.buildMetadataQuery(celexId, language);
 
-    const data = await this.executeSparql<MetadataSparqlResponse>(sparql);
+    const data = await this.executeSparql<MetadataSparqlResponse>(sparql, 'lookup');
 
     if (data.results.bindings.length === 0) {
       throw new Error(`No metadata found for CELEX: ${celexId}`);
@@ -760,8 +846,8 @@ export class CellarClient {
     const lang = language;
     const escaped = escapeSparqlString(celexId);
 
-    // Use FILTER(STR(...)) for CELEX matching — literals may be typed as xsd:string
-    const sourceFilter = `    ?sourceWork cdm:resource_legal_id_celex ?srcCelex .\n    FILTER(STR(?srcCelex) = "${escaped}")`;
+    // Exact typed xsd:string literal so Virtuoso uses the CELEX index (#108).
+    const sourceFilter = `    ?sourceWork cdm:resource_legal_id_celex "${escaped}"^^xsd:string .`;
 
     const citesBlock = [
       '  {',
@@ -809,6 +895,7 @@ export class CellarClient {
 
     return [
       'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
+      'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
       '',
       'SELECT DISTINCT ?celex ?title ?date ?resType ?rel WHERE {',
       body,
@@ -836,7 +923,7 @@ export class CellarClient {
   ): Promise<CitationEntry[]> {
     const httpLang = LANGUAGE_ISO_MAP[language] ?? DEFAULT_ISO;
     const sparql = this.buildCitationsQuery(celexId, language, direction, limit);
-    const data = await this.executeSparql<CitationsSparqlResponse>(sparql);
+    const data = await this.executeSparql<CitationsSparqlResponse>(sparql, 'lookup');
 
     return data.results.bindings.map((b) => {
       const rel = b.rel.value;
@@ -922,13 +1009,47 @@ export class CellarClient {
    * in both cases so the client-side dedup-by-CELEX (a work can carry several
    * resource-types) cannot drop the result count below the requested `limit`.
    */
-  buildCaseLawQuery(params: CaseLawQueryParams): string {
+  buildCaseLawQuery(params: CaseLawQueryParams, candidateCelexes?: string[]): string {
     // params.language / params.type / params.court are Zod-validated enums; user
     // free-text (query, celex_id, ecli, related_celex) only enters via
     // escapeSparqlString. The 3-letter language code IS the language-URI suffix.
     const lang = params.language;
+    const hasCelexCandidates = Boolean(candidateCelexes?.length);
 
     const whereLines: string[] = [];
+
+    // Case-number fast-path (#97) and exact celex_id / ecli lookups (#108):
+    // anchor on the typed literal(s) with VALUES at the very top of WHERE so
+    // Virtuoso drives from the (P,O,S) index (~60–300 ms vs 3–29 s for
+    // FILTER(STR(...)) or title CONTAINS scans). Plain untyped literals return
+    // 0 rows in Virtuoso because resource_legal_id_celex and case-law_ecli are
+    // typed xsd:string. Note: candidateCelexes and params.celex_id are mutually
+    // exclusive (caseLawQuery skips the fast-path when celex_id is given).
+    const celexAnchorBound = hasCelexCandidates || Boolean(params.celex_id);
+    if (candidateCelexes?.length) {
+      const valuesList = candidateCelexes
+        .map((id) => `"${escapeSparqlString(id)}"^^xsd:string`)
+        .join(' ');
+      whereLines.push(
+        `    VALUES ?celex { ${valuesList} }`,
+        '    ?work cdm:resource_legal_id_celex ?celex .',
+      );
+    } else if (params.celex_id) {
+      whereLines.push(
+        `    VALUES ?celex { "${escapeSparqlString(params.celex_id)}"^^xsd:string }`,
+        '    ?work cdm:resource_legal_id_celex ?celex .',
+      );
+    }
+
+    // ECLI anchor at top of WHERE when provided (#108; 50k/50k live sample
+    // 2026-12-10). Cellar stores ECLIs in uppercase canonical form; normalize
+    // case-insensitive schema input to uppercase here before it enters SPARQL.
+    if (params.ecli) {
+      whereLines.push(
+        `    VALUES ?ecli { "${escapeSparqlString(params.ecli.toUpperCase())}"^^xsd:string }`,
+        '    ?work cdm:case-law_ecli ?ecli .',
+      );
+    }
 
     // Resource type (case-law procedure type). Same rationale as buildSparqlQuery:
     // BIND the exact filtered type as ?resType so a multi-type work cannot report
@@ -952,32 +1073,64 @@ export class CellarClient {
       '    FILTER(STR(?sector) = "6")',
     );
 
-    // CELEX identifier (always selected).
-    whereLines.push('    ?work cdm:resource_legal_id_celex ?celex .');
-    if (params.celex_id) {
-      whereLines.push(`    FILTER(STR(?celex) = "${escapeSparqlString(params.celex_id)}")`);
+    // CELEX identifier (always selected; already bound above in VALUES mode).
+    if (!celexAnchorBound) {
+      whereLines.push('    ?work cdm:resource_legal_id_celex ?celex .');
     }
 
-    // ECLI: anchor on it when provided, otherwise fetch it optionally for output.
-    // Cellar stores ECLIs in their uppercase canonical form; the schema accepts
-    // lowercase input for user-friendliness (ECLI_REGEX is case-insensitive), so
-    // normalize to uppercase here — the one spot where the value enters the
-    // query — otherwise a lowercase input would validate but silently match zero
-    // rows.
-    if (params.ecli) {
-      whereLines.push(
-        '    ?work cdm:case-law_ecli ?ecli .',
-        `    FILTER(STR(?ecli) = "${escapeSparqlString(params.ecli.toUpperCase())}")`,
-      );
-    } else {
+    // When no ECLI anchor was provided, fetch ECLI optionally for output.
+    if (!params.ecli) {
       whereLines.push('    OPTIONAL { ?work cdm:case-law_ecli ?ecli . }');
     }
 
-    // Case law interpreting a given legal act.
-    if (params.related_celex) {
+    // Case law tied to one provision of the act (#89). Replaces the plain
+    // interprets-relation below: the provision sits in owl:Axiom annotations on
+    // both the interprets and the cites relation, so both are matched and each
+    // row says which. Anchored on the act's CELEX literal, the REGEX only scans
+    // that act's annotations — never all literals. The regex is built from
+    // parsed digits/letters only. The anchor is a subquery with its own LIMIT,
+    // which Virtuoso cannot inline, so it is evaluated first. Inline (and as a
+    // subquery without LIMIT) a constant resource-type (type=JUDG) became the
+    // driving pattern and timed out (live 2026-12-04, GDPR Art. 17(1), recital
+    // 39); with the inner LIMIT the same query answers in seconds. It groups per
+    // CELEX and keeps only sector 6, so its LIMIT counts rulings, not
+    // annotation rows (EU trade mark regulation Art. 8: 3919 rows, 2192 works —
+    // a row cap silently dropped rulings; fixed after review). Grouping on
+    // ?celex rather than ?work (using a separate ?srcWork inside the subquery)
+    // is required because Cellar sometimes stores all provision axioms on a
+    // single-language duplicate work (the language of the case, e.g. DEU-only
+    // for 62021CJ0667) while the 23/24-language expressions sit on a sibling
+    // work with the same CELEX (#104).
+    const provision = params.provision ? parseProvision(params.provision) : null;
+    if (params.provision && !provision) {
+      throw new Error(`Unrecognised provision "${params.provision}".`);
+    }
+    if (provision && !params.related_celex) {
+      throw new Error('provision requires related_celex (the act the provision belongs to).');
+    }
+    if (provision && params.related_celex) {
+      whereLines.unshift(
+        '    {',
+        '      SELECT ?celex (GROUP_CONCAT(DISTINCT ?hit; separator=";") AS ?hits) WHERE {',
+        '        VALUES (?rel ?ann ?how) {',
+        '          (cdm:case-law_interpretes_resource_legal annot:reference_to_modified_location "interprets")',
+        '          (cdm:work_cites_work annot:fragment_cited_target "cites")',
+        '        }',
+        `        ?act cdm:resource_legal_id_celex "${escapeSparqlString(params.related_celex)}"^^xsd:string .`,
+        '        ?ax owl:annotatedTarget ?act ; owl:annotatedProperty ?rel ; owl:annotatedSource ?srcWork ; ?ann ?prov .',
+        `        FILTER(REGEX(STR(?prov), "${escapeSparqlString(provisionRegex(provision))}"))`,
+        '        ?srcWork cdm:resource_legal_id_sector ?anchorSector .',
+        '        FILTER(STR(?anchorSector) = "6")',
+        '        ?srcWork cdm:resource_legal_id_celex ?celex .',
+        '        OPTIONAL { ?ax annot:fragment_citing_source ?paras . }',
+        '        BIND(CONCAT(?how, "|", STR(?prov), "|", COALESCE(STR(?paras), "")) AS ?hit)',
+        `      } GROUP BY ?celex LIMIT ${CASE_LAW_PROVISION_WORK_LIMIT}`,
+        '    }',
+      );
+    } else if (params.related_celex) {
+      // Case law interpreting a given legal act (typed xsd:string anchor, #108).
       whereLines.push(
-        '    ?act cdm:resource_legal_id_celex ?actCelex .',
-        `    FILTER(STR(?actCelex) = "${escapeSparqlString(params.related_celex)}")`,
+        `    ?act cdm:resource_legal_id_celex "${escapeSparqlString(params.related_celex)}"^^xsd:string .`,
         '    ?work cdm:case-law_interpretes_resource_legal ?act .',
       );
     }
@@ -1001,23 +1154,59 @@ export class CellarClient {
     // Date is OPTIONAL.
     whereLines.push('    OPTIONAL { ?work cdm:work_date_document ?date . }');
 
-    // Title substring filter.
-    if (params.query) {
-      whereLines.push(
-        `    FILTER(CONTAINS(LCASE(STR(?title)), LCASE("${escapeSparqlString(params.query)}")))`,
+    // Title substring filter. Case numbers ("C-131/12") are spelled with
+    // different hyphen characters across titles, so a query holding a hyphen
+    // matches any of them (issue #87): an OR of literal CONTAINS, no regex.
+    // Skipped when candidateCelexes already resolved the case number (#97).
+    if (params.query && !hasCelexCandidates) {
+      const clauses = hyphenVariants(params.query).map(
+        (variant) => `CONTAINS(LCASE(STR(?title)), LCASE("${escapeSparqlString(variant)}"))`,
       );
+      whereLines.push(`    FILTER(${clauses.join(' || ')})`);
     }
 
-    // Date filters.
-    if (params.date_from) {
-      whereLines.push(`    FILTER(?date >= "${params.date_from}"^^xsd:date)`);
-    }
-    if (params.date_to) {
-      whereLines.push(`    FILTER(?date <= "${params.date_to}"^^xsd:date)`);
+    // Date filters. Omitted from SPARQL for provision queries (#107) and
+    // applied client-side in caseLawQuery() after merging/ranking: Virtuoso
+    // silently drops valid rulings when an outer FILTER(?date <= ...) is
+    // evaluated over the grouped provision subquery (live-verified 2026-12-10
+    // on GDPR Art. 6, date_to=2023-06-30: 14 of 18 returned). The provision
+    // query already fetches all matching rulings up to its work/row caps.
+    // Trade-off: the outer LIMIT (CASE_LAW_PROVISION_ROW_LIMIT = 10000) now
+    // counts out-of-window rows too; hitting either cap sets `truncated: true`
+    // before date filtering, so nothing is dropped silently (and the largest
+    // known provision set, ~2200 rulings, stays well below the cap).
+    if (!provision) {
+      if (params.date_from) {
+        whereLines.push(`    FILTER(?date >= "${params.date_from}"^^xsd:date)`);
+      }
+      if (params.date_to) {
+        whereLines.push(`    FILTER(?date <= "${params.date_to}"^^xsd:date)`);
+      }
     }
 
-    const hasNarrowAnchor = Boolean(params.celex_id || params.ecli || params.related_celex);
+    const hasNarrowAnchor = Boolean(
+      params.celex_id || params.ecli || params.related_celex || hasCelexCandidates,
+    );
     const oversampledLimit = Math.min(params.limit * 3, 150);
+
+    if (provision) {
+      // All rows, no ORDER BY: caseLawQuery aggregates per ruling and ranks.
+      // ?work is omitted from SELECT DISTINCT so duplicate Cellar works with
+      // identical projected values collapse server-side; rows whose titles
+      // differ across sibling works (e.g. in the language of the case) are
+      // merged client-side in rankProvisionMatches (#104).
+      return [
+        'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
+        'PREFIX annot: <http://publications.europa.eu/ontology/annotation#>',
+        'PREFIX owl: <http://www.w3.org/2002/07/owl#>',
+        'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
+        '',
+        'SELECT DISTINCT ?celex ?ecli ?title ?date ?resType ?hits WHERE {',
+        ...whereLines,
+        '}',
+        `LIMIT ${CASE_LAW_PROVISION_ROW_LIMIT}`,
+      ].join('\n');
+    }
 
     const lines = [
       'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
@@ -1042,10 +1231,40 @@ export class CellarClient {
    * (empty dates last), dedup by CELEX (a work can carry multiple
    * resource-types), slice to the requested limit (the SPARQL LIMIT was
    * oversampled).
+   *
+   * Case-number fast-path (#97): when `query` is a standalone CJEU case number
+   * and no other narrow anchor (celex_id / ecli / related_celex) is given,
+   * query its candidate CELEX IDs with VALUES first, falling back to the title
+   * scan only when that returns zero rows (e.g. a later number in a joined
+   * case, or a pending case with only an INFO_JUDICIAL notice). Errors from the
+   * fast-path propagate without falling back.
    */
   async caseLawQuery(params: CaseLawQueryParams): Promise<CaseLawResult> {
-    const sparql = this.buildCaseLawQuery(params);
-    const data = await this.executeSparql<CaseLawSparqlResponse>(sparql);
+    const hasOtherAnchor = Boolean(params.celex_id || params.ecli || params.related_celex);
+    const parsedCase = !hasOtherAnchor && params.query ? parseCaseNumber(params.query) : null;
+
+    let data: CaseLawSparqlResponse | undefined;
+    if (parsedCase) {
+      const candidates = caseNumberToCelexCandidates(parsedCase, {
+        court: params.court,
+        type: params.type,
+      });
+      if (candidates.length === 0) {
+        return { results: [], total: 0 };
+      }
+      const fastSparql = this.buildCaseLawQuery(params, candidates);
+      const fastData = await this.executeSparql<CaseLawSparqlResponse>(fastSparql, 'lookup');
+      if (fastData.results.bindings.length > 0) {
+        data = fastData;
+      }
+    }
+
+    if (!data) {
+      const sparql = this.buildCaseLawQuery(params);
+      const kind = params.celex_id || params.ecli ? 'lookup' : 'search';
+      data = await this.executeSparql<CaseLawSparqlResponse>(sparql, kind);
+    }
+
     const httpLang = LANGUAGE_ISO_MAP[params.language] ?? DEFAULT_ISO;
 
     const entries: CaseLawEntry[] = data.results.bindings.map((b) => ({
@@ -1056,6 +1275,37 @@ export class CellarClient {
       type: b.resType.value,
       eurlex_url: `${EURLEX_BASE}/${httpLang}/TXT/?uri=CELEX:${b.celex.value}`,
     }));
+
+    if (params.provision) {
+      const ranked = rankProvisionMatches(entries, data.results.bindings);
+      // Either cap reached BEFORE date filtering: the match list may be
+      // incomplete even if fewer rulings remain inside the date window (#107).
+      const truncated =
+        ranked.length >= CASE_LAW_PROVISION_WORK_LIMIT ||
+        data.results.bindings.length >= CASE_LAW_PROVISION_ROW_LIMIT;
+      // Client-side date filtering for provision queries (#107) — see
+      // buildCaseLawQuery(). Matches SPARQL xsd:date FILTER semantics: undated
+      // rulings are excluded when a date bound is active; bounds are inclusive
+      // on the YYYY-MM-DD date prefix (tolerating optional tz suffixes).
+      const filtered =
+        params.date_from || params.date_to
+          ? ranked.filter((r) => {
+              const dateMatch = /^(\d{4}-\d{2}-\d{2})/.exec(r.date);
+              if (!dateMatch) return false;
+              const day = dateMatch[1];
+              if (params.date_from && day < params.date_from) return false;
+              if (params.date_to && day > params.date_to) return false;
+              return true;
+            })
+          : ranked;
+      const results = filtered.slice(0, params.limit);
+      return {
+        results,
+        total: results.length,
+        total_matched: filtered.length,
+        truncated,
+      };
+    }
 
     const limited = sortDedupSlice(entries, params.limit);
     return { results: limited, total: limited.length };
@@ -1096,8 +1346,7 @@ export class CellarClient {
     const nimCelexRegex = `^${escapeRegexMetachars(nimPrefix)}[A-Z]{3}_`;
 
     const lines = [
-      '    ?dir cdm:resource_legal_id_celex ?dirCelex .',
-      `    FILTER(STR(?dirCelex) = "${escapedCelex}")`,
+      `    ?dir cdm:resource_legal_id_celex "${escapedCelex}"^^xsd:string .`,
       '    ?nim cdm:measure_national_implementing_implements_resource_legal ?dir .',
       '    ?nim cdm:resource_legal_id_celex ?celex .',
       `    FILTER(REGEX(STR(?celex), "${escapeSparqlString(nimCelexRegex)}"))`,
@@ -1134,6 +1383,7 @@ export class CellarClient {
   buildTranspositionQuery(params: TranspositionQueryParams): string {
     return [
       'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
+      'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
       '',
       'SELECT DISTINCT ?celex ?cc ?title ?date WHERE {',
       ...this.transpositionWhereLines(params),
@@ -1147,6 +1397,7 @@ export class CellarClient {
   private buildTranspositionCountQuery(params: TranspositionQueryParams): string {
     return [
       'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
+      'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
       '',
       'SELECT (COUNT(DISTINCT ?celex) AS ?n) WHERE {',
       ...this.transpositionWhereLines(params),
@@ -1170,8 +1421,11 @@ export class CellarClient {
    */
   async transpositionQuery(params: TranspositionQueryParams): Promise<TranspositionResult> {
     const [dataResult, countResult] = await Promise.allSettled([
-      this.executeSparql<TranspositionSparqlResponse>(this.buildTranspositionQuery(params)),
-      this.executeSparql<CountSparqlResponse>(this.buildTranspositionCountQuery(params)),
+      this.executeSparql<TranspositionSparqlResponse>(
+        this.buildTranspositionQuery(params),
+        'lookup',
+      ),
+      this.executeSparql<CountSparqlResponse>(this.buildTranspositionCountQuery(params), 'lookup'),
     ]);
 
     if (dataResult.status === 'rejected') {
@@ -1230,10 +1484,10 @@ export class CellarClient {
 
     return [
       'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
+      'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
       '',
       'SELECT DISTINCT ?summary ?legissumId ?date ?obsolete ?title WHERE {',
-      '  ?act cdm:resource_legal_id_celex ?celexVal .',
-      `  FILTER(STR(?celexVal) = "${escaped}")`,
+      `  ?act cdm:resource_legal_id_celex "${escaped}"^^xsd:string .`,
       '  ?summary cdm:summary_legislation_eu_summarizes_resource_legal ?act .',
       '  OPTIONAL { ?summary cdm:summary_legislation_eu_id_legissum ?legissumId . }',
       '  OPTIONAL { ?summary cdm:work_date_document ?date . }',
@@ -1256,7 +1510,7 @@ export class CellarClient {
    */
   async findSummaries(celexId: string, language: string): Promise<SummaryMeta[]> {
     const sparql = this.buildSummaryQuery(celexId, language);
-    const data = await this.executeSparql<SummarySparqlResponse>(sparql);
+    const data = await this.executeSparql<SummarySparqlResponse>(sparql, 'lookup');
 
     return data.results.bindings.map((b) => ({
       uri: b.summary.value,
@@ -1491,9 +1745,9 @@ export class CellarClient {
   /**
    * Resolves an ELI (full URL or short `type/year/number`) to its CELEX ID via
    * SPARQL. ELI is stored as the typed literal `cdm:resource_legal_eli`
-   * (xsd:anyURI) — matched with FILTER(STR(...)) exactly as the metadata/citations
-   * queries match CELEX literals. Probed 2026-07-05: GDPR ELI resolves to
-   * 32016R0679, AI Act ELI to 32024R1689.
+   * (xsd:anyURI) — matched directly as a typed literal so Virtuoso uses the
+   * index (#108). Probed 2026-07-05: GDPR ELI resolves to 32016R0679, AI Act
+   * ELI to 32024R1689.
    *
    * @throws with example ELI formats when the ELI is malformed or unresolvable.
    */
@@ -1502,9 +1756,10 @@ export class CellarClient {
 
     const sparql = [
       'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
+      'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
       'SELECT ?celex WHERE {',
-      '  ?work cdm:resource_legal_eli ?eli .',
-      `  FILTER(STR(?eli) = "${escapeSparqlString(canonical)}")`,
+      // Exact typed xsd:anyURI literal (50k/50k live sample, 2026-12-10; #108).
+      `  ?work cdm:resource_legal_eli "${escapeSparqlString(canonical)}"^^xsd:anyURI .`,
       '  ?work cdm:resource_legal_id_celex ?celex .',
       '}',
       'LIMIT 1',
@@ -1512,10 +1767,19 @@ export class CellarClient {
 
     const data = await this.executeSparql<{
       results: { bindings: { celex: { value: string } }[] };
-    }>(sparql);
+    }>(sparql, 'lookup');
 
     const bindings = data.results.bindings;
     if (bindings.length === 0) {
+      const lastSegment = canonical.slice(canonical.lastIndexOf('/') + 1);
+      if (isEliVersionDate(lastSegment)) {
+        throw new Error(
+          `Could not resolve ELI "${eli}" (${canonical}) to a CELEX ID: no consolidated version has this ELI ` +
+            `(wrong act, or no consolidation of it dated exactly ${lastSegment}). ` +
+            'A dated ELI resolves only on the exact date of a consolidated version. For the version that applied on a given date, ' +
+            'call eurlex_consolidated with date set to that date; its consolidated_celex works as celex_id in eurlex_fetch and eurlex_structure.',
+        );
+      }
       throw new Error(
         `Could not resolve ELI "${eli}" (${canonical}) to a CELEX ID: no matching EU act found. ` +
           'Examples: "reg/2016/679" (GDPR), "dir/2022/2555" (NIS2).',
@@ -1550,7 +1814,7 @@ export class CellarClient {
 
     const data = await this.executeSparql<{
       results: { bindings: { celex: { value: string } }[] };
-    }>(sparql);
+    }>(sparql, 'lookup');
 
     const bindings = data.results.bindings;
     if (bindings.length === 0) {
@@ -1570,53 +1834,130 @@ export class CellarClient {
   };
 
   /**
-   * Finds the consolidated CELEX ID for a given document via SPARQL.
-   * Consolidated CELEX IDs have prefix 0, e.g. 02024R1689-20240712.
+   * Lists every consolidated CELEX ID of an act via SPARQL, newest first.
+   * Consolidated CELEX IDs have prefix 0, e.g. 02024R1689-20240712. The list
+   * includes consolidations dated in the future (Cellar publishes them before
+   * the amendments apply), so callers must pick by date — see
+   * findConsolidatedVersions(). Cached per act; an empty list ("no
+   * consolidated version") is cached too.
+   */
+  async listConsolidatedCelexes(docType: string, year: number, number: number): Promise<string[]> {
+    const cacheKey = `${docType}/${year}/${number}`;
+    const cached = this.consolidatedCelexCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const typeLetter = CellarClient.DOC_TYPE_CELEX_MAP[docType] ?? 'R';
+    const paddedNumber = String(number).padStart(4, '0');
+    const baseCelex = `3${year}${typeLetter}${paddedNumber}`;
+    const celexBody = `0${year}${typeLetter}${paddedNumber}`;
+
+    // Anchored on the base act, NOT a REGEX over every CELEX literal in Cellar:
+    // that full scan was intermittently slow and, on 2026-12-03, timed out on
+    // every call (504 / 30s) while anchored queries stayed fast.
+    // cdm:act_consolidated_consolidates_resource_legal links each consolidated
+    // version to the act it consolidates — and also to the acts that act amends
+    // (e.g. AI Act → 02018R1139-…), so the STRSTARTS filter keeps this act's
+    // own versions. year/typeLetter/number are Zod-validated numbers/enums
+    // (not user-controlled free text), so no escaping is required.
+    const sparql = [
+      'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
+      'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>',
+      // No SELECT DISTINCT (it slowed the old REGEX scan); duplicates are
+      // collapsed client-side below.
+      `SELECT ?celex WHERE {`,
+      `  ?base cdm:resource_legal_id_celex "${baseCelex}"^^xsd:string .`,
+      `  ?cons cdm:act_consolidated_consolidates_resource_legal ?base .`,
+      `  ?cons cdm:resource_legal_id_celex ?celex .`,
+      `  FILTER(STRSTARTS(STR(?celex), "${celexBody}"))`,
+      `}`,
+      // Invariant: the "-YYYYMMDD" suffix sorts lexicographically, so DESC
+      // order is newest consolidation first (a bare body sorts last).
+      `ORDER BY DESC(?celex)`,
+      `LIMIT ${CONSOLIDATED_VERSIONS_LIMIT}`,
+    ].join('\n');
+
+    const data = await this.executeSparql<{
+      results: { bindings: { celex: { value: string } }[] };
+    }>(sparql, 'lookup');
+    // STRSTARTS alone would also admit a longer document number (0679 →
+    // 06791): keep only the bare body or the body plus a "-YYYYMMDD" date.
+    // Dedup and re-sort client-side so the newest-first invariant does not
+    // depend on the endpoint honouring ORDER BY.
+    const ownVersion = new RegExp(`^${celexBody}(-\\d{8})?$`);
+    const result = [...new Set(data.results.bindings.map((binding) => binding.celex.value))]
+      .filter((celex) => ownVersion.test(celex))
+      .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    this.consolidatedCelexCache.set(cacheKey, result);
+    return result;
+  }
+
+  /**
+   * Splits an act's consolidations into the one that applies on the as-of
+   * date and the next one dated after it (issues #85, #86).
+   *
+   * The date of a consolidated version is the date from which the latest
+   * amendment it includes applies (EUR-Lex "start date"), so the newest
+   * version dated on or before a day is the one that applied on that day.
+   *
+   * - `asOf`: the date used, "YYYY-MM-DD" — the `asOfDate` argument, or today
+   *   in Brussels (see CONSOLIDATION_TIME_ZONE) when it is omitted.
+   * - `current`: the newest consolidation dated on or before `asOf`, or `null`
+   *   when there is none (every consolidation is dated later). Without an
+   *   `asOfDate` an undated bare CELEX counts as current; with one it is never
+   *   picked, because its date is unknown.
+   * - `upcoming`: the earliest consolidation dated after `asOf`, or `null`.
+   *
+   * Every as-of date is served from the same cached version list.
+   */
+  async findConsolidatedVersions(
+    docType: string,
+    year: number,
+    number: number,
+    asOfDate?: string,
+  ): Promise<{ current: string | null; upcoming: string | null; asOf: string }> {
+    const all = await this.listConsolidatedCelexes(docType, year, number);
+    const asOfStamp =
+      asOfDate !== undefined ? asOfDate.replace(/-/g, '') : consolidationDateStamp(this.now());
+    const asOf = stampToIsoDate(asOfStamp);
+
+    let upcoming: string | null = null;
+    for (const celex of all) {
+      const stamp = consolidatedCelexStamp(celex);
+      if (stamp === null) {
+        // Undated bare CELEX: sorts last, so it is only reached when no dated
+        // version qualifies. Its date is unknown, so it cannot answer an
+        // explicit as-of date.
+        if (asOfDate !== undefined) continue;
+        return { current: celex, upcoming, asOf };
+      }
+      if (stamp > asOfStamp) {
+        // Newest-first order: the last later one seen is the earliest.
+        upcoming = celex;
+        continue;
+      }
+      return { current: celex, upcoming, asOf };
+    }
+    return { current: null, upcoming, asOf };
+  }
+
+  /**
+   * Finds the consolidated CELEX ID that applies today, or `null`. Thin wrapper
+   * over findConsolidatedVersions() for callers that need only that one.
    */
   async findConsolidatedCelex(
     docType: string,
     year: number,
     number: number,
   ): Promise<string | null> {
-    const cacheKey = `${docType}/${year}/${number}`;
-    const cached = this.consolidatedCelexCache.get(cacheKey);
-    if (cached !== undefined) return cached;
-
-    const typeLetter = CellarClient.DOC_TYPE_CELEX_MAP[docType] ?? 'R';
-    const celexBody = `0${year}${typeLetter}${String(number).padStart(4, '0')}`;
-
-    // Anchored regex instead of a bare STRSTARTS prefix: a 4-digit number like
-    // 0679 must NOT match a longer document number (e.g. 06791). The consolidated
-    // CELEX is either the bare body or the body plus a "-YYYYMMDD" consolidation
-    // date suffix. year/typeLetter/number are Zod-validated numbers/enums (not
-    // user-controlled free text), so no escaping is required.
-    const celexRegex = `^${celexBody}(-[0-9]{8})?$`;
-
-    const sparql = [
-      'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>',
-      `SELECT ?celex WHERE {`,
-      `  ?work cdm:resource_legal_id_celex ?celex .`,
-      `  FILTER(REGEX(STR(?celex), "${celexRegex}"))`,
-      `}`,
-      // Invariant: the "-YYYYMMDD" suffix sorts lexicographically, so the largest
-      // CELEX IS the newest consolidation. DESC + LIMIT 1 returns exactly that.
-      `ORDER BY DESC(?celex)`,
-      `LIMIT 1`,
-    ].join('\n');
-
-    const data = await this.executeSparql<{
-      results: { bindings: { celex: { value: string } }[] };
-    }>(sparql);
-    // null is a legitimate "no consolidated version found" result — cached just
-    // like a hit, since re-querying would just re-confirm the same absence.
-    const result = data.results.bindings.length > 0 ? data.results.bindings[0].celex.value : null;
-    this.consolidatedCelexCache.set(cacheKey, result);
-    return result;
+    return (await this.findConsolidatedVersions(docType, year, number)).current;
   }
 
   /**
-   * Fetches the consolidated (currently applicable) version of an EU legal act.
-   * Step 1: Find consolidated CELEX ID via SPARQL.
+   * Fetches the consolidated version of an EU legal act that applies on
+   * `asOfDate` ("YYYY-MM-DD"), or today when it is omitted.
+   * Step 1: Find the consolidated CELEX ID dated on or before that date via
+   *         SPARQL (cached list); the earliest later one (if any) is returned
+   *         alongside.
    * Step 2: Fetch document from Cellar REST (same endpoint as fetchDocument).
    */
   async fetchConsolidated(
@@ -1624,11 +1965,48 @@ export class CellarClient {
     year: number,
     number: number,
     language: string,
-  ): Promise<{ content: string; eliUrl: string; consolidatedCelex: string }> {
-    // Step 1: Find consolidated CELEX ID
-    const consolidatedCelex = await this.findConsolidatedCelex(docType, year, number);
+    asOfDate?: string,
+  ): Promise<{
+    content: string;
+    eliUrl: string;
+    consolidatedCelex: string;
+    upcomingConsolidatedCelex: string | null;
+    asOf: string;
+  }> {
+    // Step 1: Find the consolidated CELEX ID that applies on the as-of date
+    const {
+      current: consolidatedCelex,
+      upcoming: upcomingConsolidatedCelex,
+      asOf,
+    } = await this.findConsolidatedVersions(docType, year, number, asOfDate);
 
     if (!consolidatedCelex) {
+      const upcomingStamp = upcomingConsolidatedCelex
+        ? consolidatedCelexStamp(upcomingConsolidatedCelex)
+        : null;
+      if (upcomingConsolidatedCelex && upcomingStamp && asOfDate !== undefined) {
+        throw new Error(
+          `No consolidated version of ${docType}/${year}/${number} is dated on or before ${asOf}: the earliest consolidation (${upcomingConsolidatedCelex}) is dated ${stampToIsoDate(upcomingStamp)}. ` +
+            'EUR-Lex may not hold consolidations for earlier periods. Use eurlex_fetch with the CELEX ID for the original OJ version.',
+        );
+      }
+      if (asOfDate !== undefined) {
+        const undated = (await this.listConsolidatedCelexes(docType, year, number)).find(
+          (celex) => consolidatedCelexStamp(celex) === null,
+        );
+        if (undated) {
+          throw new Error(
+            `The only consolidated version of ${docType}/${year}/${number} (${undated}) is undated, so it cannot be matched to ${asOf}. ` +
+              'Call eurlex_consolidated without date to read it, or eurlex_fetch with the CELEX ID for the original OJ version.',
+          );
+        }
+      }
+      if (upcomingConsolidatedCelex && upcomingStamp) {
+        throw new Error(
+          `No consolidated version of ${docType}/${year}/${number} applies yet: the earliest consolidation (${upcomingConsolidatedCelex}) is dated ${stampToIsoDate(upcomingStamp)}, which is in the future. ` +
+            'Use eurlex_fetch with the CELEX ID for the original OJ version.',
+        );
+      }
       throw new Error(
         `No consolidated version available for ${docType}/${year}/${number}. ` +
           'Use eurlex_fetch with the CELEX ID for the original OJ version.',
@@ -1643,8 +2021,14 @@ export class CellarClient {
       notAcceptableError: `Consolidated document ${consolidatedCelex} is not available in XHTML format. Older documents may only exist as PDF on EUR-Lex.`,
     });
 
-    const eliUrl = `http://data.europa.eu/eli/${docType}/${year}/${number}`;
-    return { content, eliUrl, consolidatedCelex };
+    // Each consolidated version has its own ELI: the act's ELI plus the
+    // version date (probed 2026-12-04: ".../dir/2015/2366/2025-01-17" and
+    // ".../reg/2016/679/2016-05-04" resolve to their consolidated CELEX). An
+    // undated bare CELEX keeps the act's ELI.
+    const actEli = `http://data.europa.eu/eli/${docType}/${year}/${number}`;
+    const versionStamp = consolidatedCelexStamp(consolidatedCelex);
+    const eliUrl = versionStamp ? `${actEli}/${stampToIsoDate(versionStamp)}` : actEli;
+    return { content, eliUrl, consolidatedCelex, upcomingConsolidatedCelex, asOf };
   }
 }
 
@@ -1655,3 +2039,96 @@ export class CellarClient {
  * CellarClient()` per call would make the caching above pointless.
  */
 export const sharedCellarClient = new CellarClient();
+
+/**
+ * Aggregates provision-filter rows (one per ruling x resource type x title, each
+ * carrying the ruling's `hits`) into one entry per ruling and ranks them (#89). Relevance: "subject" when the
+ * ruling is tagged as interpreting the provision or cites it in paragraph 1 —
+ * where the Court states what the case concerns ("This request ... concerns the
+ * interpretation of ..."); "discussed" when cited in two or more paragraphs;
+ * else "mentioned". The paragraph-1 signal is a heuristic, spot-checked live on
+ * 2026-12-04 (C-200/23 cites GDPR Art. 17 in para. 1 without an interprets tag;
+ * C-416/23 cites it once, in para. 45, and is about Art. 57). Sorted by
+ * relevance, then number of citing paragraphs, then date (newest first).
+ * `entries` and `bindings` are index-aligned.
+ */
+function rankProvisionMatches(
+  entries: CaseLawEntry[],
+  bindings: CaseLawSparqlResponse['results']['bindings'],
+): CaseLawEntry[] {
+  const byCelex = new Map<
+    string,
+    { entry: CaseLawEntry; relations: Set<string>; provisions: Set<string>; paras: Set<number> }
+  >();
+
+  entries.forEach((entry, i) => {
+    const b = bindings[i];
+    let agg = byCelex.get(entry.celex);
+    if (!agg) {
+      agg = { entry, relations: new Set(), provisions: new Set(), paras: new Set() };
+      byCelex.set(entry.celex, agg);
+    } else {
+      // Sibling works for the same CELEX can carry slightly different titles in
+      // the language of the case (one with the referring-court clause, one
+      // without), or omit/vary optional metadata such as date/ecli. Without
+      // ORDER BY, merge deterministically and order-independently: prefer the
+      // fuller (longer) title (breaking equal-length ties lexicographically,
+      // #104), and for date/ecli prefer any non-empty value, breaking ties by
+      // earliest date / lexicographically smallest ECLI (#107).
+      const pickTitle =
+        entry.title.length > agg.entry.title.length ||
+        (entry.title.length === agg.entry.title.length && entry.title < agg.entry.title);
+      const pickDate = entry.date !== '' && (agg.entry.date === '' || entry.date < agg.entry.date);
+      const pickEcli = entry.ecli !== '' && (agg.entry.ecli === '' || entry.ecli < agg.entry.ecli);
+      if (pickTitle || pickDate || pickEcli) {
+        agg.entry = {
+          ...agg.entry,
+          ...(pickTitle ? { title: entry.title } : {}),
+          ...(pickDate ? { date: entry.date } : {}),
+          ...(pickEcli ? { ecli: entry.ecli } : {}),
+        };
+      }
+    }
+    for (const hit of (b.hits?.value ?? '').split(';')) {
+      const [how, prov, paras] = hit.split('|');
+      if (!how || !prov) continue;
+      agg.relations.add(how);
+      agg.provisions.add(prov);
+      for (const n of parseCitingParagraphs(paras ?? '')) agg.paras.add(n);
+    }
+  });
+
+  const ranked: (CaseLawEntry & { provision_match: ProvisionMatch })[] = [...byCelex.values()].map(
+    ({ entry, relations, provisions, paras }) => {
+      const citing = [...paras].sort((a, b) => a - b);
+      const relevance: ProvisionMatch['relevance'] =
+        relations.has('interprets') || paras.has(1)
+          ? 'subject'
+          : citing.length >= 2
+            ? 'discussed'
+            : 'mentioned';
+      return {
+        ...entry,
+        provision_match: {
+          relevance,
+          relations: (['interprets', 'cites'] as const).filter((r) => relations.has(r)),
+          provisions: [...provisions].sort(),
+          citing_paragraphs: citing,
+        },
+      };
+    },
+  );
+
+  return ranked.sort((a, b) => {
+    const ma = a.provision_match;
+    const mb = b.provision_match;
+    const byRank = PROVISION_RELEVANCE_RANK[ma.relevance] - PROVISION_RELEVANCE_RANK[mb.relevance];
+    if (byRank !== 0) return byRank;
+    const byParas = mb.citing_paragraphs.length - ma.citing_paragraphs.length;
+    if (byParas !== 0) return byParas;
+    if (a.date === b.date) return 0;
+    if (a.date === '') return 1;
+    if (b.date === '') return -1;
+    return a.date < b.date ? 1 : -1;
+  });
+}
